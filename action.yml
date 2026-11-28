@@ -1,0 +1,20 @@
+name: 'Gemini PR & Commit Assistant'
+description: 'Summarizes PR diffs, flags debug code or secrets, and suggests a clean commit title.'
+inputs:
+  github-token:
+    description: 'GitHub token with pull-requests: write permission'
+    required: true
+  gemini-api-key:
+    description: 'Google AI Studio Gemini API key'
+    required: true
+  model:
+    description: 'Gemini model ID (e.g., gemini-3.8-flash or gemini-3.5-flash-lite)'
+    required: false
+    default: 'gemini-3.8-flash'
+  max-diff-chars:
+    description: 'Maximum diff characters sent to Gemini'
+    required: false
+    default: '80000'
+runs:
+  using: 'node24'
+  main: 'dist/index.js'
