@@ -55,10 +55,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run Gemini PR Assistant
-        uses: YOUR-USERNAME/pr-gemini-assistant@v1
+        uses: angeloecon/PR-Commit-Assistant@v1
         with:
-          github-token: \${{ secrets.GITHUB_TOKEN }}
-          gemini-api-key: \${{ secrets.GEMINI_API_KEY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
           # Optional overrides:
           # model: gemini-3.8-flash
           # max-diff-chars: 80000
