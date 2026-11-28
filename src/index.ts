@@ -1,55 +1,103 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
-import { analyzeDiff,type PrReviewResult } from './gemini';
+import { analyzeDiff, DEFAULT_FALLBACK_MODEL } from './gemini';
+import { mergeFlags } from './security';
+import {
+  buildDiffPayload,
+  findBotComment,
+  formatComment,
+  formatEmptyReviewComment,
+  parseIgnorePatterns,
+  parseMaxDiffChars
+} from './review';
 
-const COMMENT_MARKER = '<!-- gemini-pr-assistant -->';
-const IGNORED_PATTERNS = [
-  /(^|\/)package-lock\.json$/,
-  /(^|\/)yarn\.lock$/,
-  /(^|\/)pnpm-lock\.yaml$/,
-  /^dist\//
-];
+function isForkPullRequest(pr: Record<string, unknown>): boolean {
+  const head = pr.head as { repo?: { full_name?: string; fork?: boolean } | null } | undefined;
+  const base = pr.base as { repo?: { full_name?: string } | null } | undefined;
+  if (!head?.repo || !base?.repo) {
+    return false;
+  }
+  if (head.repo.full_name && base.repo.full_name) {
+    return head.repo.full_name !== base.repo.full_name;
+  }
+  return Boolean(head.repo.fork);
+}
 
-function formatComment(review: PrReviewResult, truncated: boolean): string {
-  const changesList = review.changes.map((item) => `- ${item}`).join('\n');
-  const flagsSection =
-    review.flags.length === 0
-      ? 'No leftover debug code, secrets, or obvious issues detected.'
-      : review.flags
-          .map((f) => `- **[${f.category.toUpperCase()}]** \`${f.file}\`: ${f.message}`)
-          .join('\n');
+async function upsertBotComment(
+  octokit: ReturnType<typeof github.getOctokit>,
+  owner: string,
+  repo: string,
+  issueNumber: number,
+  body: string
+): Promise<void> {
+  const existingComments = await octokit.paginate(octokit.rest.issues.listComments, {
+    owner,
+    repo,
+    issue_number: issueNumber
+  });
 
-  const truncationNote = truncated
-    ? '\n\n> *Note: Diff was truncated to stay within the configured character limit.*'
-    : '';
+  const botComment = findBotComment(existingComments);
 
-  return [
-    COMMENT_MARKER,
-    `## Gemini PR Review (Risk: \`${review.riskLevel.toUpperCase()}\`)`,
-    '',
-    review.summary,
-    '',
-    '### Key Changes',
-    changesList,
-    '',
-    '### Flags & Checks',
-    flagsSection,
-    '',
-    `**Suggested Squash Commit Title:** \`${review.suggestedCommitTitle}\``,
-    truncationNote
-  ].join('\n');
+  if (botComment) {
+    try {
+      await octokit.rest.issues.updateComment({
+        owner,
+        repo,
+        comment_id: botComment.id,
+        body
+      });
+      return;
+    } catch (error) {
+      const status = (error as { status?: number } | undefined)?.status;
+      if (status !== 403 && status !== 404) {
+        throw error;
+      }
+      core.warning(
+        `Could not update existing bot comment #${botComment.id} (status ${status}); creating a new comment instead.`
+      );
+    }
+  }
+
+  await octokit.rest.issues.createComment({
+    owner,
+    repo,
+    issue_number: issueNumber,
+    body
+  });
 }
 
 async function run(): Promise<void> {
   try {
     const token = core.getInput('github-token', { required: true });
-    const apiKey = core.getInput('gemini-api-key', { required: true });
-    const model = core.getInput('model') || 'gemini-3.8-flash';
-    const maxDiffChars = Number.parseInt(core.getInput('max-diff-chars') || '80000', 10);
+    const apiKey = core.getInput('gemini-api-key').trim();
+    const model = core.getInput('model').trim() || 'gemini-3.8-flash';
+    const fallbackModelInput = core.getInput('fallback-model').trim();
+    const fallbackModel = fallbackModelInput || DEFAULT_FALLBACK_MODEL;
+    const { value: maxDiffChars, warning: maxDiffWarning } = parseMaxDiffChars(
+      core.getInput('max-diff-chars')
+    );
+    const extraIgnorePatterns = parseIgnorePatterns(core.getInput('ignore-patterns'));
+
+    if (maxDiffWarning) {
+      core.warning(maxDiffWarning);
+    }
 
     const pr = github.context.payload.pull_request;
     if (!pr) {
       core.info('Not a pull_request event; skipping.');
+      return;
+    }
+
+    if (!apiKey) {
+      if (isForkPullRequest(pr)) {
+        core.info(
+          'Skipping Gemini PR review: GEMINI_API_KEY is unavailable for pull requests from forks.'
+        );
+        return;
+      }
+      core.setFailed(
+        'Missing required input: gemini-api-key. Add GEMINI_API_KEY to your repository secrets.'
+      );
       return;
     }
 
@@ -63,47 +111,61 @@ async function run(): Promise<void> {
       per_page: 100
     });
 
-    const patches = files
-      .filter((f) => f.patch && !IGNORED_PATTERNS.some((re) => re.test(f.filename)))
-      .map((f) => `### File: ${f.filename} (${f.status})\n${f.patch}`);
+    const payload = buildDiffPayload(files, maxDiffChars, extraIgnorePatterns);
 
-    if (patches.length === 0) {
+    if (payload.reviewableFileCount === 0) {
       core.info('No reviewable code patches found.');
+      const existingComments = await octokit.paginate(octokit.rest.issues.listComments, {
+        owner,
+        repo,
+        issue_number: pr.number
+      });
+      const botComment = findBotComment(existingComments);
+      if (botComment) {
+        await octokit.rest.issues.updateComment({
+          owner,
+          repo,
+          comment_id: botComment.id,
+          body: formatEmptyReviewComment()
+        });
+      }
       return;
     }
 
-    let combinedDiff = patches.join('\n\n');
-    let truncated = false;
-    if (combinedDiff.length > maxDiffChars) {
-      combinedDiff = combinedDiff.slice(0, maxDiffChars);
-      truncated = true;
-    }
-
-    const review = await analyzeDiff(apiKey, model, pr.title ?? '', combinedDiff);
-    const body = formatComment(review, truncated);
-
-    const existingComments = await octokit.paginate(octokit.rest.issues.listComments, {
-      owner,
-      repo,
-      issue_number: pr.number
+    const aiReview = await analyzeDiff(apiKey, model, pr.title ?? '', payload.combinedDiff, {
+      fallbackModel,
+      onRetry: ({ model: activeModel, attempt, delayMs, reason }) => {
+        core.warning(
+          `Gemini API call failed on ${activeModel} (attempt ${attempt}); retrying in ${delayMs}ms: ${reason}`
+        );
+      },
+      onFallback: ({ fromModel, toModel, reason }) => {
+        core.warning(
+          `Primary model ${fromModel} failed (${reason}); falling back to ${toModel}.`
+        );
+      }
     });
-    const botComment = existingComments.find((c) => c.body?.includes(COMMENT_MARKER));
 
-    if (botComment) {
-      await octokit.rest.issues.updateComment({
-        owner,
-        repo,
-        comment_id: botComment.id,
-        body
-      });
-    } else {
-      await octokit.rest.issues.createComment({
-        owner,
-        repo,
-        issue_number: pr.number,
-        body
-      });
-    }
+    const mergedFlags = mergeFlags(payload.deterministicFlags, aiReview.flags);
+    const hasSecrets = mergedFlags.some((f) => f.category === 'secret');
+    const finalReview = {
+      ...aiReview,
+      riskLevel: hasSecrets ? ('high' as const) : aiReview.riskLevel,
+      flags: mergedFlags
+    };
+
+    const body = formatComment(finalReview, {
+      truncated: payload.truncated,
+      partiallyTruncatedFile: payload.partiallyTruncatedFile,
+      omittedFiles: payload.omittedFiles
+    });
+
+    await upsertBotComment(octokit, owner, repo, pr.number, body);
+
+    core.setOutput('risk-level', finalReview.riskLevel);
+    core.setOutput('flags-count', String(finalReview.flags.length));
+    core.setOutput('has-secrets', String(hasSecrets));
+    core.setOutput('suggested-commit-title', finalReview.suggestedCommitTitle);
   } catch (error) {
     core.setFailed(error instanceof Error ? error.message : String(error));
   }

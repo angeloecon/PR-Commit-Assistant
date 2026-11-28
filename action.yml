@@ -5,16 +5,33 @@ inputs:
     description: 'GitHub token with pull-requests: write permission'
     required: true
   gemini-api-key:
-    description: 'Google AI Studio Gemini API key'
-    required: true
+    description: 'Google AI Studio Gemini API key (automatically skipped on fork PRs without secret access)'
+    required: false
   model:
-    description: 'Gemini model ID (e.g., gemini-3.8-flash or gemini-3.5-flash-lite)'
+    description: 'Primary Gemini model ID (e.g., gemini-3.8-flash or gemini-3.5-flash-lite)'
     required: false
     default: 'gemini-3.8-flash'
+  fallback-model:
+    description: 'Fallback Gemini model ID used when the primary model fails with transient 429/503 errors'
+    required: false
+    default: 'gemini-3.5-flash-lite'
   max-diff-chars:
-    description: 'Maximum diff characters sent to Gemini'
+    description: 'Maximum diff characters sent to Gemini before truncation'
     required: false
     default: '80000'
+  ignore-patterns:
+    description: 'Optional comma- or newline-separated glob patterns for additional files to ignore (e.g., generated/**, *.svg)'
+    required: false
+    default: ''
+outputs:
+  risk-level:
+    description: 'Estimated pull request risk level (low, medium, or high)'
+  flags-count:
+    description: 'Total number of review flags detected'
+  has-secrets:
+    description: 'Whether any hardcoded secret flag was detected (true or false)'
+  suggested-commit-title:
+    description: 'Suggested Conventional Commits squash title'
 runs:
   using: 'node24'
   main: 'dist/index.js'
