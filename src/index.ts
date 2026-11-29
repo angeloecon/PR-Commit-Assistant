@@ -10,6 +10,7 @@ import {
   parseBooleanInput,
   parseIgnorePatterns,
   parseMaxDiffChars,
+  parseReviewMode,
   shouldSkipPr
 } from './review';
 
@@ -88,12 +89,18 @@ async function run(): Promise<void> {
     const model = core.getInput('model').trim() || 'gemini-3.8-flash';
     const fallbackModelInput = core.getInput('fallback-model').trim();
     const fallbackModel = fallbackModelInput || DEFAULT_FALLBACK_MODEL;
+    const { value: reviewMode, warning: reviewModeWarning } = parseReviewMode(
+      core.getInput('review-mode')
+    );
     const skipDrafts = parseBooleanInput(core.getInput('skip-drafts'), true);
     const { value: maxDiffChars, warning: maxDiffWarning } = parseMaxDiffChars(
       core.getInput('max-diff-chars')
     );
     const extraIgnorePatterns = parseIgnorePatterns(core.getInput('ignore-patterns'));
 
+    if (reviewModeWarning) {
+      core.warning(reviewModeWarning);
+    }
     if (maxDiffWarning) {
       core.warning(maxDiffWarning);
     }
@@ -139,7 +146,7 @@ async function run(): Promise<void> {
       per_page: 100
     });
 
-    const payload = buildDiffPayload(files, maxDiffChars, extraIgnorePatterns);
+    const payload = buildDiffPayload(files, maxDiffChars, extraIgnorePatterns, reviewMode);
 
     if (payload.reviewableFileCount === 0) {
       core.info('No reviewable code patches found.');
@@ -173,6 +180,7 @@ async function run(): Promise<void> {
     const prDescription = typeof pr.body === 'string' ? pr.body : '';
     const aiReview = await analyzeDiff(apiKey, model, pr.title ?? '', payload.combinedDiff, {
       prDescription,
+      reviewMode,
       fallbackModel,
       onRetry: ({ model: activeModel, attempt, delayMs, reason }) => {
         core.warning(
@@ -196,6 +204,7 @@ async function run(): Promise<void> {
 
     const body = formatComment(finalReview, {
       truncated: payload.truncated,
+      reviewMode,
       partiallyTruncatedFile: payload.partiallyTruncatedFile,
       omittedFiles: payload.omittedFiles,
       filesWithoutPatch: payload.filesWithoutPatch

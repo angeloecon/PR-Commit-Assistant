@@ -1,4 +1,4 @@
-import type { ReviewFlag } from './gemini';
+import type { ReviewFlag, ReviewMode } from './gemini';
 
 interface SecretPattern {
   name: string;
@@ -45,7 +45,56 @@ export interface ScanPatchResult {
   flags: ReviewFlag[];
 }
 
-export function scanAndRedactPatch(filename: string, patch: string): ScanPatchResult {
+function buildSecretMentorGuidance(filename: string): {
+  explanation: string;
+  suggestedFix: string;
+} {
+  const lower = filename.toLowerCase();
+  let suggestedFix: string;
+
+  if (lower.endsWith('.py')) {
+    suggestedFix = [
+      'import os',
+      '',
+      'api_key = os.environ.get("API_KEY")',
+      'if not api_key:',
+      '    raise RuntimeError("Missing API_KEY environment variable")'
+    ].join('\n');
+  } else if (lower.endsWith('.go')) {
+    suggestedFix = [
+      'apiKey := os.Getenv("API_KEY")',
+      'if apiKey == "" {',
+      '    return errors.New("missing API_KEY environment variable")',
+      '}'
+    ].join('\n');
+  } else if (lower.endsWith('.java')) {
+    suggestedFix = [
+      'String apiKey = System.getenv("API_KEY");',
+      'if (apiKey == null || apiKey.isBlank()) {',
+      '    throw new IllegalStateException("Missing API_KEY environment variable");',
+      '}'
+    ].join('\n');
+  } else {
+    suggestedFix = [
+      'const apiKey = process.env.API_KEY;',
+      'if (!apiKey) {',
+      '  throw new Error("Missing API_KEY environment variable");',
+      '}'
+    ].join('\n');
+  }
+
+  return {
+    explanation:
+      'Hardcoded secrets committed to source control stay in Git history even if deleted later and are routinely harvested by automated bots. Rotate the exposed credential immediately, move it to an environment variable (such as a gitignored .env file locally or GitHub Actions Secrets in CI), and read it at runtime.',
+    suggestedFix
+  };
+}
+
+export function scanAndRedactPatch(
+  filename: string,
+  patch: string,
+  reviewMode: ReviewMode = 'pragmatic'
+): ScanPatchResult {
   const detectedTypes = new Set<string>();
   const lines = patch.split('\n');
 
@@ -87,11 +136,19 @@ export function scanAndRedactPatch(filename: string, patch: string): ScanPatchRe
     return sanitizedLine;
   });
 
-  const flags: ReviewFlag[] = Array.from(detectedTypes).map((secretType) => ({
-    file: filename,
-    category: 'secret',
-    message: `Potential ${secretType} detected in added lines (value redacted before AI analysis).`
-  }));
+  const mentorGuidance = reviewMode === 'mentor' ? buildSecretMentorGuidance(filename) : undefined;
+  const flags: ReviewFlag[] = Array.from(detectedTypes).map((secretType) => {
+    const base: ReviewFlag = {
+      file: filename,
+      category: 'secret',
+      message: `Potential ${secretType} detected in added lines (value redacted before AI analysis).`
+    };
+    if (mentorGuidance) {
+      base.explanation = mentorGuidance.explanation;
+      base.suggestedFix = mentorGuidance.suggestedFix;
+    }
+    return base;
+  });
 
   return {
     sanitizedPatch: sanitizedLines.join('\n'),

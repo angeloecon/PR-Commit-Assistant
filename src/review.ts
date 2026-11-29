@@ -1,4 +1,9 @@
-import type { PrReviewResult, ReviewFlag } from './gemini';
+import {
+  DEFAULT_REVIEW_MODE,
+  type PrReviewResult,
+  type ReviewFlag,
+  type ReviewMode
+} from './gemini';
 import { scanAndRedactPatch } from './security';
 
 export const COMMENT_MARKER = '<!-- gemini-pr-assistant -->';
@@ -31,6 +36,44 @@ const BINARY_EXTENSION_REGEX =
 
 const SKIP_TITLE_REGEX = /\[(?:skip\s+ai|ai\s+skip|skip\s+gemini|gemini\s+skip)\]/i;
 
+const EXTENSION_LANGUAGE_MAP: Record<string, string> = {
+  ts: 'ts',
+  mts: 'ts',
+  cts: 'ts',
+  tsx: 'tsx',
+  js: 'js',
+  mjs: 'js',
+  cjs: 'js',
+  jsx: 'jsx',
+  py: 'python',
+  java: 'java',
+  kt: 'kotlin',
+  kts: 'kotlin',
+  go: 'go',
+  rs: 'rust',
+  cs: 'csharp',
+  cpp: 'cpp',
+  cc: 'cpp',
+  cxx: 'cpp',
+  hpp: 'cpp',
+  c: 'c',
+  h: 'c',
+  rb: 'ruby',
+  php: 'php',
+  swift: 'swift',
+  sh: 'bash',
+  bash: 'bash',
+  zsh: 'bash',
+  ps1: 'powershell',
+  yml: 'yaml',
+  yaml: 'yaml',
+  json: 'json',
+  sql: 'sql',
+  html: 'html',
+  css: 'css',
+  scss: 'scss'
+};
+
 export interface PullFile {
   filename: string;
   status: string;
@@ -49,6 +92,7 @@ export interface DiffPayloadResult {
 
 export interface FormatCommentOptions {
   truncated: boolean;
+  reviewMode?: ReviewMode | undefined;
   partiallyTruncatedFile?: string | undefined;
   omittedFiles?: string[] | undefined;
   filesWithoutPatch?: string[] | undefined;
@@ -61,6 +105,21 @@ export interface IssueCommentLike {
     login?: string | undefined;
     type?: string | undefined;
   } | null | undefined;
+}
+
+export function parseReviewMode(rawInput: string): { value: ReviewMode; warning?: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { value: DEFAULT_REVIEW_MODE };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (normalized === 'pragmatic' || normalized === 'mentor') {
+    return { value: normalized };
+  }
+  return {
+    value: DEFAULT_REVIEW_MODE,
+    warning: `Invalid review-mode value "${trimmed}"; expected "pragmatic" or "mentor". Falling back to "${DEFAULT_REVIEW_MODE}".`
+  };
 }
 
 export function parseBooleanInput(rawInput: string, defaultValue: boolean): boolean {
@@ -175,7 +234,8 @@ export function shouldIgnoreFile(filename: string, extraPatterns: RegExp[] = [])
 export function buildDiffPayload(
   files: PullFile[],
   maxDiffChars: number,
-  extraIgnorePatterns: RegExp[] = []
+  extraIgnorePatterns: RegExp[] = [],
+  reviewMode: ReviewMode = DEFAULT_REVIEW_MODE
 ): DiffPayloadResult {
   const nonIgnoredFiles = files.filter((f) => !shouldIgnoreFile(f.filename, extraIgnorePatterns));
   const reviewableFiles = nonIgnoredFiles.filter((f) => Boolean(f.patch));
@@ -192,7 +252,7 @@ export function buildDiffPayload(
 
   for (const file of reviewableFiles) {
     // Always scan every reviewable file for secrets even if the diff exceeds maxDiffChars
-    const { sanitizedPatch, flags } = scanAndRedactPatch(file.filename, file.patch!);
+    const { sanitizedPatch, flags } = scanAndRedactPatch(file.filename, file.patch!, reviewMode);
     deterministicFlags.push(...flags);
 
     if (truncated) {
@@ -239,6 +299,24 @@ export function inlineCode(text: string): string {
   return needsPadding ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
 }
 
+export function inferCodeLanguage(filename: string): string {
+  const base = filename.split(/[\\/]/).pop() ?? '';
+  const dotIdx = base.lastIndexOf('.');
+  if (dotIdx <= 0 || dotIdx === base.length - 1) {
+    return '';
+  }
+  const ext = base.slice(dotIdx + 1).toLowerCase();
+  return EXTENSION_LANGUAGE_MAP[ext] ?? '';
+}
+
+export function codeBlock(code: string, language = ''): string {
+  const normalized = code.replace(/\r\n/g, '\n').trim();
+  const backtickRuns = normalized.match(/`+/g);
+  const maxRun = backtickRuns ? Math.max(...backtickRuns.map((run) => run.length)) : 0;
+  const fence = '`'.repeat(Math.max(3, maxRun + 1));
+  return `${fence}${language}\n${normalized}\n${fence}`;
+}
+
 function formatFileListPreview(files: string[], limit = 10): string {
   const preview = files
     .slice(0, limit)
@@ -249,7 +327,38 @@ function formatFileListPreview(files: string[], limit = 10): string {
   return `${preview}${suffix}`;
 }
 
+function normalizeSingleLine(text: string): string {
+  return text.replace(/\r?\n+/g, ' ').trim();
+}
+
+function formatFlagItem(flag: ReviewFlag, reviewMode: ReviewMode): string {
+  const header = `- **[${flag.category.toUpperCase()}]** ${inlineCode(flag.file)}: ${normalizeSingleLine(flag.message)}`;
+  if (reviewMode !== 'mentor' || (!flag.explanation && !flag.suggestedFix)) {
+    return header;
+  }
+
+  const parts = [header];
+  if (flag.explanation) {
+    parts.push(`  **Why it matters:** ${normalizeSingleLine(flag.explanation)}`);
+  }
+  if (flag.suggestedFix) {
+    const lang = inferCodeLanguage(flag.file);
+    const indentedBlock = codeBlock(flag.suggestedFix, lang)
+      .split('\n')
+      .map((line) => `  ${line}`)
+      .join('\n');
+    parts.push(
+      ['  <details>', '  <summary>Suggested fix</summary>', '', indentedBlock, '', '  </details>'].join(
+        '\n'
+      )
+    );
+  }
+
+  return parts.join('\n\n');
+}
+
 export function formatComment(review: PrReviewResult, options: FormatCommentOptions): string {
+  const reviewMode: ReviewMode = options.reviewMode ?? DEFAULT_REVIEW_MODE;
   const changesList =
     review.changes.length === 0
       ? '- No major code changes summarized.'
@@ -259,8 +368,8 @@ export function formatComment(review: PrReviewResult, options: FormatCommentOpti
     review.flags.length === 0
       ? 'No leftover debug code, secrets, or obvious issues detected.'
       : review.flags
-          .map((f) => `- **[${f.category.toUpperCase()}]** ${inlineCode(f.file)}: ${f.message}`)
-          .join('\n');
+          .map((f) => formatFlagItem(f, reviewMode))
+          .join(reviewMode === 'mentor' ? '\n\n' : '\n');
 
   const notes: string[] = [];
   if (options.truncated) {
@@ -285,9 +394,14 @@ export function formatComment(review: PrReviewResult, options: FormatCommentOpti
     );
   }
 
+  const heading =
+    reviewMode === 'mentor'
+      ? `## Gemini PR Review — Mentor Mode (Risk: ${inlineCode(review.riskLevel.toUpperCase())})`
+      : `## Gemini PR Review (Risk: ${inlineCode(review.riskLevel.toUpperCase())})`;
+
   const sections = [
     COMMENT_MARKER,
-    `## Gemini PR Review (Risk: ${inlineCode(review.riskLevel.toUpperCase())})`,
+    heading,
     '',
     review.summary,
     '',
@@ -310,7 +424,25 @@ export function formatComment(review: PrReviewResult, options: FormatCommentOpti
   }
 
   const capNotice = '\n\n> *Note: Review comment was shortened to stay within GitHub limits.*';
-  return fullComment.slice(0, MAX_COMMENT_LENGTH - capNotice.length) + capNotice;
+  const reserveForClosures = 48;
+  let clipped = fullComment.slice(
+    0,
+    Math.max(0, MAX_COMMENT_LENGTH - capNotice.length - reserveForClosures)
+  );
+
+  // Close any unclosed fenced code block or <details> tag if truncation cut inside one
+  const fenceLines = clipped.match(/^[ \t]*`{3,}/gm) ?? [];
+  if (fenceLines.length % 2 === 1) {
+    const lastFence = fenceLines[fenceLines.length - 1]!.trim();
+    clipped += `\n  ${lastFence}`;
+  }
+  const openDetails = (clipped.match(/<details>/gi) ?? []).length;
+  const closeDetails = (clipped.match(/<\/details>/gi) ?? []).length;
+  if (openDetails > closeDetails) {
+    clipped += '\n\n  </details>';
+  }
+
+  return clipped + capNotice;
 }
 
 export function formatEmptyReviewComment(): string {

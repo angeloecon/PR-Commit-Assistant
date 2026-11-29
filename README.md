@@ -4,6 +4,7 @@ A lightweight TypeScript GitHub Action powered by the Google Gemini API (`@googl
 
 ## Features
 
+- **Configurable Review Modes (`pragmatic` vs. `mentor`):** Choose terse, signal-only feedback for experienced devs (`pragmatic`, default) or educational **Mentor Mode** (`mentor`), which explains *why* each bug, anti-pattern, or security issue matters in 2–3 sentences along with a collapsible corrected code snippet—ideal for university capstones, bootcamps, and junior devs.
 - **Structured PR Summaries:** Generates a high-level summary and bulleted breakdown of key code changes using strict JSON schema enforcement (with PR description context).
 - **Local Secret Pre-Scan & Redaction:** Deterministically detects common API keys/tokens on added lines and redacts values before sending diffs to Gemini, elevating risk to `HIGH` even when diffs are truncated.
 - **Automated Safety Checks:** Flags hardcoded secrets/tokens, leftover `console.log`/debug statements, and obvious logic bugs, with prompt-injection fencing for untrusted diff content.
@@ -13,6 +14,8 @@ A lightweight TypeScript GitHub Action powered by the Google Gemini API (`@googl
 - **Smart Filtering & Opt-Outs:** Ignores lockfiles, build outputs (`dist/`, `build/`, `.next/`, `coverage/`), minified/map/snapshot files, custom glob `ignore-patterns`, draft PRs (`skip-drafts`), `[skip ai]` / `[skip gemini]` PR titles, and fork PRs without secret access.
 
 ## Example Output
+
+### Pragmatic Mode (Default)
 
 > ## Gemini PR Review (Risk: `HIGH`)
 >
@@ -25,6 +28,35 @@ A lightweight TypeScript GitHub Action powered by the Google Gemini API (`@googl
 > ### Flags & Checks
 > - **[SECRET]** `src/auth.ts`: Potential Secret API key (sk-*) detected in added lines (value redacted before AI analysis).
 > - **[DEBUG]** `src/auth.ts`: Leftover `console.log` statement found.
+>
+> **Suggested Squash Commit Title:** `feat(auth): add temporary login helper`
+
+### Mentor Mode (`review-mode: mentor`)
+
+> ## Gemini PR Review — Mentor Mode (Risk: `HIGH`)
+>
+> This pull request adds a temporary login helper function containing a hardcoded secret and a debug statement.
+>
+> ### Key Changes
+> - Added a hardcoded API secret inside the login function
+> - Added a `console.log` debug statement for tracking user logins
+>
+> ### Flags & Checks
+> - **[SECRET]** `src/auth.ts`: Potential Secret API key (sk-*) detected in added lines (value redacted before AI analysis).
+>
+>   **Why it matters:** Hardcoded secrets committed to source control stay in Git history even if deleted later and are routinely harvested by automated bots. Rotate the exposed credential immediately, move it to an environment variable, and read it at runtime.
+>
+>   <details>
+>   <summary>Suggested fix</summary>
+>
+>   ```ts
+>   const apiKey = process.env.API_KEY;
+>   if (!apiKey) {
+>     throw new Error("Missing API_KEY environment variable");
+>   }
+>   ```
+>
+>   </details>
 >
 > **Suggested Squash Commit Title:** `feat(auth): add temporary login helper`
 
@@ -66,6 +98,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           gemini-api-key: ${{ secrets.GEMINI_API_KEY }}
           # Optional overrides:
+          # review-mode: mentor        # pragmatic (default) or mentor
           # model: gemini-3.8-flash
           # fallback-model: gemini-3.5-flash-lite
           # max-diff-chars: 80000
@@ -79,6 +112,7 @@ jobs:
 | :--- | :--- | :--- | :--- |
 | `github-token` | Yes | — | GitHub token with `pull-requests: write` permission (usually `${{ secrets.GITHUB_TOKEN }}`). |
 | `gemini-api-key` | No* | — | Google AI Studio Gemini API key stored as a repository secret. Automatically skipped on fork PRs without secret access; required for same-repo PRs. |
+| `review-mode` | No | `pragmatic` | Review style: `pragmatic` (terse, signal-only) or `mentor` (2–3 sentence explanation + collapsible suggested fix snippet per flag). |
 | `model` | No | `gemini-3.8-flash` | Primary Gemini model ID used for analysis. |
 | `fallback-model` | No | `gemini-3.5-flash-lite` | Fallback model ID used if the primary model fails with transient `429`/`503` errors. |
 | `max-diff-chars` | No | `80000` | Maximum diff character length sent to Gemini before truncation (minimum `200`). |

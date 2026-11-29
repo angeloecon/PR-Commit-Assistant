@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   analyzeDiff,
   buildUntrustedPrompt,
+  DEFAULT_REVIEW_MODE,
+  getReviewJsonSchema,
+  getSystemInstruction,
   isRetryableError,
   MAX_PR_DESCRIPTION_CHARS,
   parseReviewResult,
@@ -12,17 +15,20 @@ import {
 import { mergeFlags, scanAndRedactPatch } from '../src/security';
 import {
   buildDiffPayload,
+  codeBlock,
   COMMENT_MARKER,
   DEFAULT_MAX_DIFF_CHARS,
   findBotComment,
   formatComment,
   formatEmptyReviewComment,
+  inferCodeLanguage,
   inlineCode,
   MAX_COMMENT_LENGTH,
   MIN_MAX_DIFF_CHARS,
   parseBooleanInput,
   parseIgnorePatterns,
   parseMaxDiffChars,
+  parseReviewMode,
   shouldIgnoreFile,
   shouldSkipPr
 } from '../src/review';
@@ -58,6 +64,23 @@ test('scanAndRedactPatch detects and redacts secrets on added lines only', () =>
   assert.equal(sanitizedPatch.includes('+const safePassword = "changeme";'), true);
   assert.ok(flags.length >= 4);
   assert.ok(flags.every((f) => f.category === 'secret' && f.file === 'src/auth.ts'));
+  // Pragmatic mode does not attach mentor explanations
+  assert.ok(flags.every((f) => f.explanation === undefined && f.suggestedFix === undefined));
+});
+
+test('scanAndRedactPatch enriches deterministic secret flags with language-aware mentor guidance in mentor mode', () => {
+  const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+  const pyPatch = `+AWS_KEY = "${fakeAwsKey}"`;
+  const tsPatch = `+const key = "${fakeAwsKey}";`;
+
+  const pyResult = scanAndRedactPatch('app/config.py', pyPatch, 'mentor');
+  assert.equal(pyResult.flags.length, 1);
+  assert.ok(pyResult.flags[0]?.explanation?.includes('Git history'));
+  assert.ok(pyResult.flags[0]?.suggestedFix?.includes('os.environ.get'));
+
+  const tsResult = scanAndRedactPatch('src/config.ts', tsPatch, 'mentor');
+  assert.equal(tsResult.flags.length, 1);
+  assert.ok(tsResult.flags[0]?.suggestedFix?.includes('process.env.API_KEY'));
 });
 
 test('mergeFlags preserves deterministic secrets and avoids duplicate messages', () => {
@@ -91,6 +114,17 @@ test('mergeFlags preserves deterministic secrets and avoids duplicate messages',
   assert.equal(merged.length, 2);
   assert.equal(merged[0]?.category, 'secret');
   assert.equal(merged[1]?.category, 'debug');
+});
+
+test('parseReviewMode handles default, valid modes, case insensitivity, and invalid fallback', () => {
+  assert.deepEqual(parseReviewMode(''), { value: DEFAULT_REVIEW_MODE });
+  assert.deepEqual(parseReviewMode('pragmatic'), { value: 'pragmatic' });
+  assert.deepEqual(parseReviewMode('MENTOR'), { value: 'mentor' });
+  assert.deepEqual(parseReviewMode('  Mentor  '), { value: 'mentor' });
+
+  const invalid = parseReviewMode('strict');
+  assert.equal(invalid.value, 'pragmatic');
+  assert.ok(invalid.warning?.includes('Invalid review-mode value "strict"'));
 });
 
 test('parseMaxDiffChars handles valid, empty, small, and invalid values safely', () => {
@@ -153,15 +187,17 @@ test('buildDiffPayload tracks omitted/large files, never returns empty on tiny l
     { filename: 'src/b.ts', status: 'added', patch: `+const key = "${fakeAwsKey}";` }
   ];
 
-  const payload = buildDiffPayload(files, 160);
+  const payload = buildDiffPayload(files, 160, [], 'mentor');
   assert.equal(payload.reviewableFileCount, 2);
   assert.equal(payload.truncated, true);
   assert.deepEqual(payload.omittedFiles, ['src/b.ts']);
   assert.deepEqual(payload.filesWithoutPatch, ['src/huge-generated.ts']);
-  // Even though src/b.ts was omitted from the AI diff due to truncation, secret scanning caught it
+  // Even though src/b.ts was omitted from the AI diff due to truncation, secret scanning caught it with mentor guidance
   assert.equal(payload.deterministicFlags.length, 1);
   assert.equal(payload.deterministicFlags[0]?.file, 'src/b.ts');
   assert.equal(payload.deterministicFlags[0]?.category, 'secret');
+  assert.ok(payload.deterministicFlags[0]?.explanation);
+  assert.ok(payload.deterministicFlags[0]?.suggestedFix);
 
   // Even with a tiny maxDiffChars smaller than the first file, combinedDiff is non-empty
   const tinyPayload = buildDiffPayload(
@@ -172,7 +208,19 @@ test('buildDiffPayload tracks omitted/large files, never returns empty on tiny l
   assert.equal(tinyPayload.partiallyTruncatedFile, 'src/first.ts');
 });
 
-test('inlineCode and formatComment escape backticks, list omitted/no-patch files, and cap length', () => {
+test('inferCodeLanguage and codeBlock infer syntax tags and safely escape embedded backticks', () => {
+  assert.equal(inferCodeLanguage('src/auth.ts'), 'ts');
+  assert.equal(inferCodeLanguage('scripts/train.PY'), 'python');
+  assert.equal(inferCodeLanguage('Dockerfile'), '');
+
+  assert.equal(codeBlock('const x = 1;', 'ts'), '```ts\nconst x = 1;\n```');
+  assert.equal(
+    codeBlock('const md = "```js\\nhi\\n```";', 'ts'),
+    '````ts\nconst md = "```js\\nhi\\n```";\n````'
+  );
+});
+
+test('inlineCode and formatComment escape backticks, render pragmatic vs mentor modes, and cap length', () => {
   assert.equal(inlineCode('src/file.ts'), '`src/file.ts`');
   assert.equal(inlineCode('fix: handle `backticks`\nnow'), '``fix: handle `backticks` now``');
 
@@ -181,30 +229,83 @@ test('inlineCode and formatComment escape backticks, list omitted/no-patch files
     changes: ['Added login helper'],
     riskLevel: 'high',
     suggestedCommitTitle: 'feat(auth): handle `token`\nrefresh',
-    flags: [{ file: 'src/a`b.ts', category: 'debug', message: 'Remove console.log' }]
+    flags: [
+      {
+        file: 'src/a`b.ts',
+        category: 'debug',
+        message: 'Remove console.log',
+        explanation:
+          'Leftover console.log statements can leak user data into production logs and add noisy output. Replace them with a structured logger or remove them before merging.',
+        suggestedFix: 'logger.debug({ userId }, "Login attempt");'
+      }
+    ]
   };
 
-  const comment = formatComment(review, {
+  // Pragmatic mode stays compact and does NOT expand mentor blocks
+  const pragmaticComment = formatComment(review, {
     truncated: true,
+    reviewMode: 'pragmatic',
     partiallyTruncatedFile: 'src/big.ts',
     omittedFiles: ['src/skipped1.ts', 'src/skipped2.ts'],
     filesWithoutPatch: ['src/huge.ts']
   });
 
-  assert.ok(comment.startsWith(COMMENT_MARKER));
-  assert.ok(comment.includes('``src/a`b.ts``'));
-  assert.ok(comment.includes('``feat(auth): handle `token` refresh``'));
-  assert.ok(comment.includes('partially truncated `src/big.ts`'));
-  assert.ok(comment.includes('omitted 2 file(s): `src/skipped1.ts`, `src/skipped2.ts`'));
-  assert.ok(comment.includes('omitted text patches for 1 large/non-text file(s): `src/huge.ts`'));
+  assert.ok(pragmaticComment.startsWith(COMMENT_MARKER));
+  assert.ok(pragmaticComment.includes('## Gemini PR Review (Risk: `HIGH`)'));
+  assert.equal(pragmaticComment.includes('Mentor Mode'), false);
+  assert.equal(pragmaticComment.includes('Why it matters:'), false);
+  assert.ok(pragmaticComment.includes('``src/a`b.ts``'));
+  assert.ok(pragmaticComment.includes('``feat(auth): handle `token` refresh``'));
+  assert.ok(pragmaticComment.includes('partially truncated `src/big.ts`'));
+  assert.ok(pragmaticComment.includes('omitted 2 file(s): `src/skipped1.ts`, `src/skipped2.ts`'));
+  assert.ok(
+    pragmaticComment.includes('omitted text patches for 1 large/non-text file(s): `src/huge.ts`')
+  );
+
+  // Mentor mode renders header badge, visible explanation, and collapsible syntax-highlighted fix
+  const mentorComment = formatComment(review, {
+    truncated: false,
+    reviewMode: 'mentor'
+  });
+
+  assert.ok(mentorComment.includes('## Gemini PR Review — Mentor Mode (Risk: `HIGH`)'));
+  assert.ok(mentorComment.includes('**Why it matters:** Leftover console.log statements'));
+  assert.ok(mentorComment.includes('<details>'));
+  assert.ok(mentorComment.includes('<summary>Suggested fix</summary>'));
+  assert.ok(mentorComment.includes('```ts\n  logger.debug({ userId }, "Login attempt");\n  ```'));
 
   const hugeReview: PrReviewResult = {
     ...review,
     summary: 'x'.repeat(MAX_COMMENT_LENGTH + 5000)
   };
-  const capped = formatComment(hugeReview, { truncated: false });
+  const capped = formatComment(hugeReview, { truncated: false, reviewMode: 'mentor' });
   assert.ok(capped.length <= MAX_COMMENT_LENGTH);
   assert.ok(capped.includes('shortened to stay within GitHub limits'));
+
+  // Truncation cutting right inside a Mentor Mode <details> code fence closes both cleanly
+  const hugeCodeReview: PrReviewResult = {
+    summary: 'Large mentor review.',
+    changes: ['Updated file'],
+    riskLevel: 'medium',
+    suggestedCommitTitle: 'fix: huge diff',
+    flags: [
+      {
+        file: 'src/big.ts',
+        category: 'bug',
+        message: 'Line 1\nLine 2',
+        explanation: 'First paragraph.\n\nSecond paragraph.',
+        suggestedFix: 'const x = 1;\n'.repeat(6000)
+      }
+    ]
+  };
+  const cappedCode = formatComment(hugeCodeReview, { truncated: false, reviewMode: 'mentor' });
+  assert.ok(cappedCode.length <= MAX_COMMENT_LENGTH);
+  assert.ok(cappedCode.includes('**Why it matters:** First paragraph. Second paragraph.'));
+  assert.equal((cappedCode.match(/^[ \t]*`{3,}/gm) ?? []).length % 2, 0);
+  assert.equal(
+    (cappedCode.match(/<details>/gi) ?? []).length,
+    (cappedCode.match(/<\/details>/gi) ?? []).length
+  );
 });
 
 test('formatEmptyReviewComment includes marker', () => {
@@ -234,7 +335,7 @@ test('findBotComment ignores human comments spoofing the marker', () => {
   assert.equal(onlySpoof, undefined);
 });
 
-test('parseReviewResult validates schema and strips accidental markdown fences', () => {
+test('parseReviewResult validates schema, strips accidental fences, and parses mentor fields', () => {
   const fenced = [
     '```json',
     JSON.stringify({
@@ -242,14 +343,28 @@ test('parseReviewResult validates schema and strips accidental markdown fences',
       changes: ['Refactored util'],
       riskLevel: 'low',
       suggestedCommitTitle: 'refactor: simplify helper',
-      flags: []
+      flags: [
+        {
+          file: 'src/util.ts',
+          category: 'bug',
+          message: 'Unchecked null dereference.',
+          explanation: 'Accessing .length on a nullable value throws a TypeError at runtime.',
+          suggestedFix: '```ts\nconst len = items?.length ?? 0;\n  ```'
+        }
+      ]
     }),
     '```'
   ].join('\n');
 
   const parsed = parseReviewResult(fenced);
   assert.equal(parsed.riskLevel, 'low');
-  assert.deepEqual(parsed.flags, []);
+  assert.equal(parsed.flags.length, 1);
+  assert.equal(
+    parsed.flags[0]?.explanation,
+    'Accessing .length on a nullable value throws a TypeError at runtime.'
+  );
+  // Outer markdown code fences around suggestedFix are stripped cleanly
+  assert.equal(parsed.flags[0]?.suggestedFix, 'const len = items?.length ?? 0;');
 
   assert.throws(() => parseReviewResult('not json'), /invalid JSON/i);
   assert.throws(
@@ -278,6 +393,44 @@ test('parseReviewResult validates schema and strips accidental markdown fences',
       ),
     /invalid "category"/i
   );
+  assert.throws(
+    () =>
+      parseReviewResult(
+        JSON.stringify({
+          summary: 'Bad explanation type',
+          changes: [],
+          riskLevel: 'low',
+          suggestedCommitTitle: 'fix: x',
+          flags: [{ file: 'a.ts', category: 'bug', message: 'oops', explanation: 123 }]
+        })
+      ),
+    /invalid "explanation"/i
+  );
+});
+
+test('getSystemInstruction and getReviewJsonSchema tailor prompt and schema by reviewMode', () => {
+  const pragmaticPrompt = getSystemInstruction('pragmatic');
+  const mentorPrompt = getSystemInstruction('mentor');
+
+  assert.ok(pragmaticPrompt.includes('terse, direct, and high-signal'));
+  assert.ok(mentorPrompt.includes('mentoring a student or junior developer'));
+  assert.ok(mentorPrompt.includes('SECURITY RULE'));
+
+  const pragmaticSchema = getReviewJsonSchema('pragmatic');
+  const mentorSchema = getReviewJsonSchema('mentor');
+
+  assert.deepEqual(pragmaticSchema.properties.flags.items.required, [
+    'file',
+    'category',
+    'message'
+  ]);
+  assert.deepEqual(mentorSchema.properties.flags.items.required, [
+    'file',
+    'category',
+    'message',
+    'explanation'
+  ]);
+  assert.ok('suggestedFix' in mentorSchema.properties.flags.items.properties);
 });
 
 test('buildUntrustedPrompt fences PR title, description, and diff while escaping closing tags', () => {
@@ -296,9 +449,11 @@ test('buildUntrustedPrompt fences PR title, description, and diff while escaping
   assert.ok(prompt.includes('...[truncated]'));
 });
 
-test('analyzeDiff retries transient 429/503 and malformed JSON errors and falls back to secondary model', async () => {
+test('analyzeDiff forwards reviewMode schema/instruction, retries transient errors, and falls back', async () => {
   const calls: string[] = [];
   const delays: number[] = [];
+  let sawMentorPrompt = false;
+
   const validPayload = JSON.stringify({
     summary: 'Fallback succeeded.',
     changes: ['Updated handler'],
@@ -308,8 +463,11 @@ test('analyzeDiff retries transient 429/503 and malformed JSON errors and falls 
   });
 
   const mockClient: GenerateContentLike = {
-    async generateContent({ model }) {
+    async generateContent({ model, config }) {
       calls.push(model);
+      if (config.systemInstruction.includes('mentoring a student')) {
+        sawMentorPrompt = true;
+      }
       if (model === 'gemini-3.8-flash') {
         const err = Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
         throw err;
@@ -324,6 +482,7 @@ test('analyzeDiff retries transient 429/503 and malformed JSON errors and falls 
   let fallbackNotified = false;
   const result = await analyzeDiff('fake-key', 'gemini-3.8-flash', 'Test PR', '+const x = 1;', {
     prDescription: 'Fixes retry handling',
+    reviewMode: 'mentor',
     fallbackModel: 'gemini-3.5-flash-lite',
     maxRetries: 2,
     baseDelayMs: 100,
@@ -339,6 +498,7 @@ test('analyzeDiff retries transient 429/503 and malformed JSON errors and falls 
   });
 
   assert.equal(result.summary, 'Fallback succeeded.');
+  assert.equal(sawMentorPrompt, true);
   assert.equal(fallbackNotified, true);
   assert.deepEqual(calls, [
     'gemini-3.8-flash',
