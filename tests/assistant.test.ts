@@ -32,6 +32,13 @@ import {
   shouldIgnoreFile,
   shouldSkipPr
 } from '../src/review';
+import { buildAddedFilePatch, parseUnifiedDiff } from '../src/git';
+import {
+  createTerminalSpinner,
+  evaluateExitCode,
+  formatTerminalReport,
+  parseCliArgs
+} from '../src/cli';
 
 test('scanAndRedactPatch detects and redacts secrets on added lines only', () => {
   // Build synthetic tokens dynamically so static secret scanners (e.g. GitHub Push Protection)
@@ -537,4 +544,247 @@ test('analyzeDiff does not retry or fallback on non-retryable 401 auth errors', 
   );
 
   assert.deepEqual(calls, ['gemini-3.8-flash']);
+});
+
+test('parseUnifiedDiff parses added, modified, deleted, renamed, binary, and quoted paths', () => {
+  const sample = [
+    'diff --git a/src/new.ts b/src/new.ts',
+    'new file mode 100644',
+    'index 0000000..1111111',
+    '--- /dev/null',
+    '+++ b/src/new.ts',
+    '@@ -0,0 +1,2 @@',
+    '+export const a = 1;',
+    '+console.log(a);',
+    'diff --git "a/docs/my notes.md" "b/docs/my notes.md"',
+    'index 1111111..2222222 100644',
+    '--- "a/docs/my notes.md"',
+    '+++ "b/docs/my notes.md"',
+    '@@ -1 +1,2 @@',
+    ' # Notes',
+    '+Updated line',
+    'diff --git a/src/old.ts b/src/old.ts',
+    'deleted file mode 100644',
+    '--- a/src/old.ts',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-export const removed = true;',
+    'diff --git a/src/before.ts b/src/after.ts',
+    'similarity index 90%',
+    'rename from src/before.ts',
+    'rename to src/after.ts',
+    '--- a/src/before.ts',
+    '+++ b/src/after.ts',
+    '@@ -1 +1 @@',
+    '-export const x = 1;',
+    '+export const x = 2;',
+    'diff --git a/assets/my logo.png b/assets/my logo.png',
+    'new file mode 100644',
+    'Binary files /dev/null and b/assets/my logo.png differ'
+  ].join('\n');
+
+  const files = parseUnifiedDiff(sample);
+  assert.equal(files.length, 5);
+
+  assert.equal(files[0]?.filename, 'src/new.ts');
+  assert.equal(files[0]?.status, 'added');
+  assert.ok(files[0]?.patch?.includes('+console.log(a);'));
+
+  assert.equal(files[1]?.filename, 'docs/my notes.md');
+  assert.equal(files[1]?.status, 'modified');
+  assert.ok(files[1]?.patch?.includes('+Updated line'));
+
+  assert.equal(files[2]?.filename, 'src/old.ts');
+  assert.equal(files[2]?.status, 'removed');
+  assert.ok(files[2]?.patch?.includes('-export const removed = true;'));
+
+  assert.equal(files[3]?.filename, 'src/after.ts');
+  assert.equal(files[3]?.status, 'renamed');
+  assert.ok(files[3]?.patch?.includes('+export const x = 2;'));
+
+  assert.equal(files[4]?.filename, 'assets/my logo.png');
+  assert.equal(files[4]?.status, 'added');
+  assert.equal(files[4]?.patch, undefined);
+
+  assert.deepEqual(parseUnifiedDiff('   \n  '), []);
+});
+
+test('buildAddedFilePatch formats untracked file contents as unified added hunks', () => {
+  assert.equal(buildAddedFilePatch(''), undefined);
+  assert.equal(
+    buildAddedFilePatch('const a = 1;\r\nconst b = 2;\r\n'),
+    '@@ -0,0 +1,2 @@\n+const a = 1;\n+const b = 2;'
+  );
+});
+
+test('parseCliArgs parses flags, env defaults, and rejects conflicting or invalid options', () => {
+  const defaults = parseCliArgs([], {});
+  assert.equal(defaults.diffSource, 'auto');
+  assert.equal(defaults.model, 'gemini-3.8-flash');
+  assert.equal(defaults.failOnSecret, false);
+  assert.equal(defaults.failOnRisk, undefined);
+  assert.equal(defaults.noColor, false);
+
+  const custom = parseCliArgs(
+    [
+      '--base',
+      'origin/main',
+      '-m',
+      'mentor',
+      '--fail-on-secret',
+      '--fail-on-risk',
+      'MEDIUM',
+      '--offline-secrets-only',
+      '--json'
+    ],
+    { GEMINI_MODEL: 'gemini-3.6-flash', NO_COLOR: '1' }
+  );
+  assert.equal(custom.diffSource, 'base');
+  assert.equal(custom.baseRef, 'origin/main');
+  assert.equal(custom.reviewModeInput, 'mentor');
+  assert.equal(custom.model, 'gemini-3.6-flash');
+  assert.equal(custom.failOnSecret, true);
+  assert.equal(custom.failOnRisk, 'medium');
+  assert.equal(custom.offlineSecretsOnly, true);
+  assert.equal(custom.json, true);
+  assert.equal(custom.noColor, true);
+
+  assert.throws(() => parseCliArgs(['--staged', '--base', 'main'], {}), /Conflicting diff source/i);
+  assert.throws(() => parseCliArgs(['--base', '   '], {}), /cannot be empty/i);
+  assert.throws(() => parseCliArgs(['--base=--stat'], {}), /cannot start with "-"/i);
+  assert.throws(() => parseCliArgs(['--fail-on-risk', 'critical'], {}), /Invalid --fail-on-risk/i);
+});
+
+test('evaluateExitCode enforces fail-on-secret and fail-on-risk gates cleanly', () => {
+  const cleanReview: PrReviewResult = {
+    summary: 'Clean.',
+    changes: [],
+    riskLevel: 'low',
+    suggestedCommitTitle: 'chore: clean',
+    flags: []
+  };
+  const secretReview: PrReviewResult = {
+    summary: 'Secret found.',
+    changes: [],
+    riskLevel: 'high',
+    suggestedCommitTitle: 'feat: auth',
+    flags: [{ file: 'src/auth.ts', category: 'secret', message: 'Hardcoded secret' }]
+  };
+
+  assert.deepEqual(evaluateExitCode(secretReview, { failOnSecret: false }), {
+    exitCode: 0,
+    reasons: []
+  });
+
+  const secretGate = evaluateExitCode(secretReview, { failOnSecret: true });
+  assert.equal(secretGate.exitCode, 2);
+  assert.equal(secretGate.reasons.length, 1);
+
+  assert.equal(
+    evaluateExitCode(cleanReview, { failOnSecret: true, failOnRisk: 'medium' }).exitCode,
+    0
+  );
+
+  const riskGate = evaluateExitCode(
+    { ...cleanReview, riskLevel: 'medium' },
+    { failOnSecret: false, failOnRisk: 'medium' }
+  );
+  assert.equal(riskGate.exitCode, 2);
+  assert.ok(riskGate.reasons[0]?.includes('meets/exceeds threshold "medium"'));
+});
+
+test('formatTerminalReport renders pragmatic, mentor, offline, color-free, and gate states', () => {
+  const review: PrReviewResult = {
+    summary: 'Adds auth helper.',
+    changes: ['Added login helper'],
+    riskLevel: 'high',
+    suggestedCommitTitle: 'feat(auth): add login helper',
+    flags: [
+      {
+        file: 'src/auth.ts',
+        category: 'secret',
+        message: 'Potential AWS key detected.',
+        explanation: 'Hardcoded secrets remain in Git history.',
+        suggestedFix: 'const key = process.env.API_KEY;'
+      }
+    ]
+  };
+
+  const mentorOutput = formatTerminalReport(review, {
+    scopeLabel: 'staged changes',
+    reviewMode: 'mentor',
+    truncated: true,
+    omittedFiles: ['src/extra.ts'],
+    useColor: false,
+    gateReasons: ['Hardcoded secret detected (--fail-on-secret).']
+  });
+
+  assert.equal(mentorOutput.includes('\x1b['), false);
+  assert.ok(mentorOutput.includes('Gemini PR Review (Mentor Mode)'));
+  assert.ok(mentorOutput.includes('Scope: staged changes'));
+  assert.ok(mentorOutput.includes('Why it matters: Hardcoded secrets remain in Git history.'));
+  assert.ok(mentorOutput.includes('Suggested fix:\n      const key = process.env.API_KEY;'));
+  assert.ok(mentorOutput.includes('Suggested Commit Title: feat(auth): add login helper'));
+  assert.ok(mentorOutput.includes('omitted 1 file(s): src/extra.ts'));
+  assert.ok(mentorOutput.includes('Blocked by CLI gate:'));
+
+  const offlineColored = formatTerminalReport(review, {
+    scopeLabel: 'standard input diff',
+    reviewMode: 'pragmatic',
+    truncated: false,
+    useColor: true,
+    offlineOnly: true
+  });
+  assert.ok(offlineColored.includes('\x1b['));
+  assert.ok(offlineColored.includes('(Offline Secret Scan)'));
+  assert.equal(offlineColored.includes('Suggested Commit Title:'), false);
+  assert.equal(offlineColored.includes('Why it matters:'), false);
+});
+
+test('createTerminalSpinner animates on interactive TTY and stays clean when disabled or non-TTY', () => {
+  const ttyWrites: string[] = [];
+  let fakeNow = 1000;
+  const ttySpinner = createTerminalSpinner({
+    enabled: true,
+    useColor: false,
+    stream: {
+      isTTY: true,
+      write(chunk: string) {
+        ttyWrites.push(chunk);
+        return true;
+      }
+    },
+    intervalMs: 5000,
+    now: () => fakeNow
+  });
+
+  ttySpinner.start('Reviewing 2 file(s) with gemini-3.8-flash...');
+  fakeNow = 4000;
+  ttySpinner.logWarning('Warning: retrying...');
+  ttySpinner.update('Retrying gemini-3.8-flash (attempt 1)...');
+  ttySpinner.stop();
+
+  const combinedTty = ttyWrites.join('');
+  assert.ok(combinedTty.includes('Reviewing 2 file(s) with gemini-3.8-flash... (0s)'));
+  assert.ok(combinedTty.includes('Warning: retrying...\n'));
+  assert.ok(combinedTty.includes('Retrying gemini-3.8-flash (attempt 1)... (3s)'));
+  assert.equal(ttyWrites[ttyWrites.length - 1], '\r\x1b[2K');
+
+  // Non-TTY / --json mode never emits carriage-return spinner frames
+  const nonTtyWrites: string[] = [];
+  const quietSpinner = createTerminalSpinner({
+    enabled: true,
+    useColor: false,
+    stream: {
+      isTTY: false,
+      write(chunk: string) {
+        nonTtyWrites.push(chunk);
+        return true;
+      }
+    }
+  });
+  quietSpinner.start('Reviewing...');
+  quietSpinner.logWarning('Warning: fallback');
+  quietSpinner.stop();
+  assert.deepEqual(nonTtyWrites, ['Warning: fallback\n']);
 });

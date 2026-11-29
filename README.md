@@ -5,6 +5,7 @@ A lightweight TypeScript GitHub Action powered by the Google Gemini API (`@googl
 ## Features
 
 - **Configurable Review Modes (`pragmatic` vs. `mentor`):** Choose terse, signal-only feedback for experienced devs (`pragmatic`, default) or educational **Mentor Mode** (`mentor`), which explains *why* each bug, anti-pattern, or security issue matters in 2–3 sentences along with a collapsible corrected code snippet—ideal for university capstones, bootcamps, and junior devs.
+- **Local CLI & Pre-Push Mode:** Review staged changes, working-tree edits, branch commits (`--base main`), or piped `git diff` straight from your terminal before pushing, including an instant `--offline-secrets-only` scanner and `--fail-on-secret` / `--fail-on-risk` Git hook gates.
 - **Structured PR Summaries:** Generates a high-level summary and bulleted breakdown of key code changes using strict JSON schema enforcement (with PR description context).
 - **Local Secret Pre-Scan & Redaction:** Deterministically detects common API keys/tokens on added lines and redacts values before sending diffs to Gemini, elevating risk to `HIGH` even when diffs are truncated.
 - **Automated Safety Checks:** Flags hardcoded secrets/tokens, leftover `console.log`/debug statements, and obvious logic bugs, with prompt-injection fencing for untrusted diff content.
@@ -128,6 +129,69 @@ jobs:
 | `has-secrets` | Whether any hardcoded secret flag was detected (`true` or `false`). |
 | `suggested-commit-title` | Suggested Conventional Commits squash title. |
 
+## Local CLI & Pre-Push Mode
+
+Run the exact same secret scanner, diff filter, and Gemini review pipeline locally in your terminal **before** committing or pushing.
+
+### Quick Usage
+
+Set `GEMINI_API_KEY` in your shell environment or a gitignored `.env` file (automatically loaded by the CLI), then run:
+
+```bash
+# Auto-detect diff (staged -> working tree -> commits ahead of default base branch)
+npm run review
+
+# Review staged changes in Mentor Mode before committing
+npm run review -- --staged --mode mentor
+
+# Review branch commits vs main and block (exit code 2) if secrets are detected
+npm run review -- --base origin/main --fail-on-secret
+
+# Ultra-fast offline secret scan (0 API calls, no GEMINI_API_KEY required)
+npm run review -- --staged --offline-secrets-only --fail-on-secret
+
+# Pipe any git diff directly via stdin or invoke via npx / bin alias (`pr-gemini-assistant` or `gemini-pr`)
+git diff main...HEAD | npx pr-gemini-assistant --stdin --mode mentor
+```
+
+### CLI Options
+
+| Flag | Description |
+| :--- | :--- |
+| `-s`, `--staged` | Review staged changes (`git diff --cached`). |
+| `-w`, `--working` | Review unstaged working-tree changes (`git diff`). |
+| `-b`, `--base <ref>` | Review branch commits in `<ref>...HEAD` (e.g., `main`, `origin/main`). |
+| `--stdin` | Read a unified `git diff` from standard input. |
+| `-m`, `--mode <mode>` | `pragmatic` (default) or `mentor`. |
+| `--model <id>` | Primary Gemini model (default: `$GEMINI_MODEL` or `gemini-3.8-flash`). |
+| `--fallback-model <id>` | Fallback Gemini model (default: `gemini-3.5-flash-lite`). |
+| `--max-diff-chars <n>` | Max diff characters before truncation (default: `80000`). |
+| `--ignore <globs>` | Extra comma-separated ignore globs (e.g., `"generated/**, *.svg"`). |
+| `--title <text>` | Optional title context (defaults to current branch and latest commit subject). |
+| `--offline-secrets-only` | Run only the local deterministic secret scanner (works offline without an API key). |
+| `--fail-on-secret` | Exit with code `2` if any `[SECRET]` flag is detected. |
+| `--fail-on-risk <level>` | Exit with code `2` if risk is `>= low`, `medium`, or `high`. |
+| `--json` | Output machine-readable JSON. |
+| `--no-color` | Disable ANSI colors (also honors `NO_COLOR`). |
+| `-h`, `--help` | Show CLI usage and available options. |
+| `-v`, `--version` | Show CLI version. |
+
+### Example Git Hooks
+
+**Pre-commit instant offline secret guard** (`.git/hooks/pre-commit`):
+
+```sh
+#!/bin/sh
+npm run review -- --staged --offline-secrets-only --mode mentor --fail-on-secret
+```
+
+**Pre-push full Gemini review** (`.git/hooks/pre-push`):
+
+```sh
+#!/bin/sh
+npm run review -- --base origin/main --mode mentor --fail-on-secret
+```
+
 ## Local Development
 
 Requires Node.js 24+ (matching the GitHub Actions `node24` runtime).
@@ -142,9 +206,12 @@ npm run typecheck
 # Run unit tests
 npm test
 
-# Bundle dist/index.js (must be committed for GitHub Actions to run)
+# Bundle dist/index.js (GitHub Action) and dist/cli.js (Local CLI)
 npm run build
 
-# Verify committed dist/index.js matches src/
+# Run local terminal review
+npm run review
+
+# Verify committed dist bundles match src/
 npm run check:dist
 ```
