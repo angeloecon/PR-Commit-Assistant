@@ -1,12 +1,13 @@
 {
   "name": "pr-gemini-assistant",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "",
   "main": "dist/index.js",
   "scripts": {
     "test": "esbuild tests/assistant.test.ts --bundle --platform=node --target=node24 --format=cjs --packages=external --outfile=node_modules/.cache/assistant.test.cjs && node node_modules/.cache/assistant.test.cjs",
     "typecheck": "tsc --noEmit",
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --minify --tree-shaking=true --outfile=dist/index.js"
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node24 --format=cjs --minify --tree-shaking=true --outfile=dist/index.js",
+    "check:dist": "npm run build && git diff --exit-code -- dist/index.js"
   },
   "keywords": [],
   "author": "",

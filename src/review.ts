@@ -3,6 +3,7 @@ import { scanAndRedactPatch } from './security';
 
 export const COMMENT_MARKER = '<!-- gemini-pr-assistant -->';
 export const DEFAULT_MAX_DIFF_CHARS = 80000;
+export const MIN_MAX_DIFF_CHARS = 200;
 export const MAX_COMMENT_LENGTH = 65000;
 
 export const DEFAULT_IGNORED_PATTERNS: RegExp[] = [
@@ -25,6 +26,11 @@ export const DEFAULT_IGNORED_PATTERNS: RegExp[] = [
   /\.snap$/
 ];
 
+const BINARY_EXTENSION_REGEX =
+  /\.(?:png|jpe?g|gif|webp|bmp|ico|svg|pdf|zip|gz|tar|tgz|7z|rar|woff2?|ttf|eot|otf|mp4|webm|mov|mp3|wav|ogg|exe|dll|so|dylib|bin|class|jar|wasm)$/i;
+
+const SKIP_TITLE_REGEX = /\[(?:skip\s+ai|ai\s+skip|skip\s+gemini|gemini\s+skip)\]/i;
+
 export interface PullFile {
   filename: string;
   status: string;
@@ -37,6 +43,7 @@ export interface DiffPayloadResult {
   truncated: boolean;
   partiallyTruncatedFile?: string | undefined;
   omittedFiles: string[];
+  filesWithoutPatch: string[];
   deterministicFlags: ReviewFlag[];
 }
 
@@ -44,6 +51,7 @@ export interface FormatCommentOptions {
   truncated: boolean;
   partiallyTruncatedFile?: string | undefined;
   omittedFiles?: string[] | undefined;
+  filesWithoutPatch?: string[] | undefined;
 }
 
 export interface IssueCommentLike {
@@ -53,6 +61,33 @@ export interface IssueCommentLike {
     login?: string | undefined;
     type?: string | undefined;
   } | null | undefined;
+}
+
+export function parseBooleanInput(rawInput: string, defaultValue: boolean): boolean {
+  const normalized = rawInput.trim().toLowerCase();
+  if (!normalized) {
+    return defaultValue;
+  }
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  return defaultValue;
+}
+
+export function shouldSkipPr(
+  pr: { draft?: boolean | undefined; title?: string | undefined },
+  skipDrafts: boolean
+): string | undefined {
+  if (skipDrafts && pr.draft) {
+    return 'Skipping Gemini PR review: pull request is marked as draft (set skip-drafts: false to review drafts).';
+  }
+  if (pr.title && SKIP_TITLE_REGEX.test(pr.title)) {
+    return 'Skipping Gemini PR review: PR title contains a skip directive ([skip ai] / [skip gemini]).';
+  }
+  return undefined;
 }
 
 export function globToRegExp(glob: string): RegExp {
@@ -120,6 +155,12 @@ export function parseMaxDiffChars(rawInput: string): { value: number; warning?: 
       warning: `Invalid max-diff-chars value "${trimmed}"; must be a positive integer. Falling back to ${DEFAULT_MAX_DIFF_CHARS}.`
     };
   }
+  if (parsed < MIN_MAX_DIFF_CHARS) {
+    return {
+      value: MIN_MAX_DIFF_CHARS,
+      warning: `max-diff-chars value ${parsed} is below minimum ${MIN_MAX_DIFF_CHARS}; clamping to ${MIN_MAX_DIFF_CHARS}.`
+    };
+  }
   return { value: parsed };
 }
 
@@ -136,9 +177,11 @@ export function buildDiffPayload(
   maxDiffChars: number,
   extraIgnorePatterns: RegExp[] = []
 ): DiffPayloadResult {
-  const reviewableFiles = files.filter(
-    (f) => Boolean(f.patch) && !shouldIgnoreFile(f.filename, extraIgnorePatterns)
-  );
+  const nonIgnoredFiles = files.filter((f) => !shouldIgnoreFile(f.filename, extraIgnorePatterns));
+  const reviewableFiles = nonIgnoredFiles.filter((f) => Boolean(f.patch));
+  const filesWithoutPatch = nonIgnoredFiles
+    .filter((f) => !f.patch && !BINARY_EXTENSION_REGEX.test(f.filename))
+    .map((f) => f.filename);
 
   const deterministicFlags: ReviewFlag[] = [];
   const includedChunks: string[] = [];
@@ -166,8 +209,8 @@ export function buildDiffPayload(
     } else {
       truncated = true;
       const remaining = maxDiffChars - usedChars - separatorLen;
-      if (remaining > 80) {
-        includedChunks.push(chunk.slice(0, remaining));
+      if (remaining > 80 || includedChunks.length === 0) {
+        includedChunks.push(chunk.slice(0, Math.max(0, remaining)));
         usedChars = maxDiffChars;
         partiallyTruncatedFile = file.filename;
       } else {
@@ -182,6 +225,7 @@ export function buildDiffPayload(
     truncated,
     partiallyTruncatedFile,
     omittedFiles,
+    filesWithoutPatch,
     deterministicFlags
   };
 }
@@ -193,6 +237,16 @@ export function inlineCode(text: string): string {
   const fence = '`'.repeat(maxRun + 1);
   const needsPadding = singleLine.startsWith('`') || singleLine.endsWith('`');
   return needsPadding ? `${fence} ${singleLine} ${fence}` : `${fence}${singleLine}${fence}`;
+}
+
+function formatFileListPreview(files: string[], limit = 10): string {
+  const preview = files
+    .slice(0, limit)
+    .map((f) => inlineCode(f))
+    .join(', ');
+  const extraCount = files.length - limit;
+  const suffix = extraCount > 0 ? `, and ${extraCount} more` : '';
+  return `${preview}${suffix}`;
 }
 
 export function formatComment(review: PrReviewResult, options: FormatCommentOptions): string {
@@ -215,14 +269,19 @@ export function formatComment(review: PrReviewResult, options: FormatCommentOpti
       details.push(`partially truncated ${inlineCode(options.partiallyTruncatedFile)}`);
     }
     if (options.omittedFiles && options.omittedFiles.length > 0) {
-      const preview = options.omittedFiles.slice(0, 10).map((f) => inlineCode(f)).join(', ');
-      const extraCount = options.omittedFiles.length - 10;
-      const suffix = extraCount > 0 ? `, and ${extraCount} more` : '';
-      details.push(`omitted ${options.omittedFiles.length} file(s): ${preview}${suffix}`);
+      details.push(
+        `omitted ${options.omittedFiles.length} file(s): ${formatFileListPreview(options.omittedFiles)}`
+      );
     }
     const detailText = details.length > 0 ? ` (${details.join('; ')})` : '';
     notes.push(
       `> *Note: Diff was truncated to stay within the configured character limit${detailText}.*`
+    );
+  }
+
+  if (options.filesWithoutPatch && options.filesWithoutPatch.length > 0) {
+    notes.push(
+      `> *Note: GitHub omitted text patches for ${options.filesWithoutPatch.length} large/non-text file(s): ${formatFileListPreview(options.filesWithoutPatch)}.*`
     );
   }
 

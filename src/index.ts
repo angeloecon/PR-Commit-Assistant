@@ -7,8 +7,10 @@ import {
   findBotComment,
   formatComment,
   formatEmptyReviewComment,
+  parseBooleanInput,
   parseIgnorePatterns,
-  parseMaxDiffChars
+  parseMaxDiffChars,
+  shouldSkipPr
 } from './review';
 
 function isForkPullRequest(pr: Record<string, unknown>): boolean {
@@ -66,6 +68,19 @@ async function upsertBotComment(
   });
 }
 
+async function writeStepSummary(markdown: string): Promise<void> {
+  if (!process.env.GITHUB_STEP_SUMMARY) {
+    return;
+  }
+  try {
+    await core.summary.addRaw(markdown).write();
+  } catch (error) {
+    core.warning(
+      `Could not write GitHub Actions step summary: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
 async function run(): Promise<void> {
   try {
     const token = core.getInput('github-token', { required: true });
@@ -73,6 +88,7 @@ async function run(): Promise<void> {
     const model = core.getInput('model').trim() || 'gemini-3.8-flash';
     const fallbackModelInput = core.getInput('fallback-model').trim();
     const fallbackModel = fallbackModelInput || DEFAULT_FALLBACK_MODEL;
+    const skipDrafts = parseBooleanInput(core.getInput('skip-drafts'), true);
     const { value: maxDiffChars, warning: maxDiffWarning } = parseMaxDiffChars(
       core.getInput('max-diff-chars')
     );
@@ -85,6 +101,18 @@ async function run(): Promise<void> {
     const pr = github.context.payload.pull_request;
     if (!pr) {
       core.info('Not a pull_request event; skipping.');
+      return;
+    }
+
+    const skipReason = shouldSkipPr(
+      {
+        draft: Boolean(pr.draft),
+        title: typeof pr.title === 'string' ? pr.title : ''
+      },
+      skipDrafts
+    );
+    if (skipReason) {
+      core.info(skipReason);
       return;
     }
 
@@ -122,17 +150,29 @@ async function run(): Promise<void> {
       });
       const botComment = findBotComment(existingComments);
       if (botComment) {
-        await octokit.rest.issues.updateComment({
-          owner,
-          repo,
-          comment_id: botComment.id,
-          body: formatEmptyReviewComment()
-        });
+        try {
+          await octokit.rest.issues.updateComment({
+            owner,
+            repo,
+            comment_id: botComment.id,
+            body: formatEmptyReviewComment()
+          });
+        } catch (error) {
+          const status = (error as { status?: number } | undefined)?.status;
+          if (status !== 403 && status !== 404) {
+            throw error;
+          }
+          core.warning(
+            `Could not update stale bot comment #${botComment.id} (status ${status}).`
+          );
+        }
       }
       return;
     }
 
+    const prDescription = typeof pr.body === 'string' ? pr.body : '';
     const aiReview = await analyzeDiff(apiKey, model, pr.title ?? '', payload.combinedDiff, {
+      prDescription,
       fallbackModel,
       onRetry: ({ model: activeModel, attempt, delayMs, reason }) => {
         core.warning(
@@ -157,10 +197,12 @@ async function run(): Promise<void> {
     const body = formatComment(finalReview, {
       truncated: payload.truncated,
       partiallyTruncatedFile: payload.partiallyTruncatedFile,
-      omittedFiles: payload.omittedFiles
+      omittedFiles: payload.omittedFiles,
+      filesWithoutPatch: payload.filesWithoutPatch
     });
 
     await upsertBotComment(octokit, owner, repo, pr.number, body);
+    await writeStepSummary(body);
 
     core.setOutput('risk-level', finalReview.riskLevel);
     core.setOutput('flags-count', String(finalReview.flags.length));

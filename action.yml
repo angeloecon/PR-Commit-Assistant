@@ -23,6 +23,10 @@ inputs:
     description: 'Optional comma- or newline-separated glob patterns for additional files to ignore (e.g., generated/**, *.svg)'
     required: false
     default: ''
+  skip-drafts:
+    description: 'Skip reviewing draft pull requests until they are marked ready for review (true or false)'
+    required: false
+    default: 'true'
 outputs:
   risk-level:
     description: 'Estimated pull request risk level (low, medium, or high)'
